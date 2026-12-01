@@ -18,9 +18,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+use dc_crypto::VolumeCipher;
 use fatfs::{FileSystem, FsOptions};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::cursor::{format_fat32, VolumeCursor};
 use crate::fstype::FsType;
@@ -52,21 +53,42 @@ pub struct MountState {
     pub kdf: String,
 }
 
-const SESSION_MAGIC: &[u8; 8] = b"DCSESS01";
+const SESSION_MAGIC_V1: &[u8; 8] = b"DCSESS01";
+const SESSION_MAGIC_V2: &[u8; 8] = b"DCSESS02";
 const SESSION_KEYRING_MARK: &[u8; 8] = b"DCSESSKR";
 const SESSION_KIND_DC01: u8 = 0;
 const SESSION_KIND_VC: u8 = 1;
 
-fn keyring_desc(id: &str) -> Option<String> {
-    if id.is_empty() || id.len() > 64 {
-        return None;
-    }
-    if !id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+fn validate_mount_id(id: &str) -> Result<(), VolumeError> {
+    if id.is_empty()
+        || id.len() > 64
+        || id.starts_with('.')
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
     {
-        return None;
+        return Err(VolumeError::Invalid(
+            "mount id must be 1..=64 of [A-Za-z0-9._-] and cannot start with '.'",
+        ));
     }
+    Ok(())
+}
+
+fn validate_fat_entry_name(name: &str) -> Result<(), VolumeError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(VolumeError::Format("unsafe filename in FAT volume".into()));
+    }
+    Ok(())
+}
+
+fn keyring_desc(id: &str) -> Option<String> {
+    validate_mount_id(id).ok()?;
     Some(format!("devicecryptor-session-{id}"))
 }
 
@@ -162,14 +184,21 @@ fn state_dir() -> Result<PathBuf, VolumeError> {
     let dir = default_mount_state_dir().map_err(|e| VolumeError::Platform(e.to_string()))?;
     ensure_parent_dir(&dir.join("x")).map_err(|e| VolumeError::Platform(e.to_string()))?;
     fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
     Ok(dir)
 }
 
 fn state_path(id: &str) -> Result<PathBuf, VolumeError> {
+    validate_mount_id(id)?;
     Ok(state_dir()?.join(format!("{id}.json")))
 }
 
 fn session_path(id: &str) -> Result<PathBuf, VolumeError> {
+    validate_mount_id(id)?;
     Ok(state_dir()?.join(format!("{id}.session")))
 }
 
@@ -209,7 +238,7 @@ pub fn list_mount_states() -> Result<Vec<MountState>, VolumeError> {
 fn save_mount_state(st: &MountState) -> Result<(), VolumeError> {
     let p = state_path(&st.id)?;
     let data = serde_json::to_string_pretty(st).map_err(|e| VolumeError::Format(e.to_string()))?;
-    fs::write(p, data)?;
+    write_private_file(&p, data.as_bytes())?;
     Ok(())
 }
 
@@ -221,51 +250,56 @@ fn remove_mount_state(id: &str) -> Result<(), VolumeError> {
     Ok(())
 }
 
-/// Persist unlocked master key for passwordless dismount.
-/// Prefers the user kernel keyring; falls back to a mode-0600 session file.
-fn save_session_key(id: &str, vol: &MountedVolume) -> Result<(), VolumeError> {
+fn encode_session_blob(vol: &MountedVolume) -> Result<Zeroizing<Vec<u8>>, VolumeError> {
     let key = vol.master_key_bytes();
-    if key.len() != 64 {
-        return Err(VolumeError::Invalid("master key must be 64 bytes"));
+    if key.len() != vol.cipher.xts_key_len() {
+        return Err(VolumeError::Invalid(
+            "master key length does not match cipher",
+        ));
     }
-    let p = session_path(id)?;
     let kind = match vol.kind {
         VolumeKind::Dc01 => SESSION_KIND_DC01,
         VolumeKind::VeraCrypt => SESSION_KIND_VC,
     };
-    let mut blob = Vec::with_capacity(8 + 1 + 1 + 4 + 8 + 8 + 64);
-    blob.extend_from_slice(SESSION_MAGIC);
+    let mut blob = Zeroizing::new(Vec::with_capacity(33 + key.len()));
+    blob.extend_from_slice(SESSION_MAGIC_V2);
     blob.push(kind);
     blob.push(if vol.is_hidden { 1 } else { 0 });
+    blob.push(vol.cipher.to_id());
+    blob.extend_from_slice(&(key.len() as u16).to_le_bytes());
     blob.extend_from_slice(&vol.sector_size.to_le_bytes());
     blob.extend_from_slice(&vol.data_offset.to_le_bytes());
     blob.extend_from_slice(&vol.data_length.to_le_bytes());
     blob.extend_from_slice(key);
+    Ok(blob)
+}
+
+/// Persist unlocked master key for passwordless dismount.
+/// Prefers the user kernel keyring; falls back to a mode-0600 session file.
+fn save_session_key(id: &str, vol: &MountedVolume) -> Result<(), VolumeError> {
+    let p = session_path(id)?;
+    let blob = encode_session_blob(vol)?;
 
     if keyring_desc(id).is_some() && try_store_keyring(id, &blob).is_ok() {
         match write_private_file(&p, SESSION_KEYRING_MARK) {
-            Ok(()) => {
-                blob.zeroize();
-                return Ok(());
-            }
+            Ok(()) => return Ok(()),
             Err(e) => {
                 if let Some(desc) = keyring_desc(id) {
                     keyring_purge(&desc);
                 }
-                blob.zeroize();
                 return Err(e);
             }
         }
     }
 
     write_private_file(&p, &blob)?;
-    blob.zeroize();
     Ok(())
 }
 
 struct SessionMaterial {
     kind: VolumeKind,
     is_hidden: bool,
+    cipher: VolumeCipher,
     sector_size: u32,
     data_offset: u64,
     data_length: u64,
@@ -285,25 +319,54 @@ fn load_session_key(id: &str) -> Result<SessionMaterial, VolumeError> {
             "mount session key missing — remount the volume (dismount does not need a password after a fresh mount)",
         ));
     }
-    let mut data = fs::read(&p)?;
+    let mut data = Zeroizing::new(fs::read(&p)?);
     if data.starts_with(SESSION_KEYRING_MARK) {
-        data.zeroize();
         let desc = keyring_desc(id).ok_or(VolumeError::Invalid(
             "mount id cannot be read from the kernel keyring",
         ))?;
-        let mut blob = keyring_read(&desc)?;
-        let parsed = parse_session_blob(&mut blob);
-        blob.zeroize();
-        return parsed;
+        let mut blob = Zeroizing::new(keyring_read(&desc)?);
+        return parse_session_blob(&mut blob);
     }
-    let parsed = parse_session_blob(&mut data);
-    data.zeroize();
-    parsed
+    parse_session_blob(&mut data)
 }
 
 fn parse_session_blob(data: &mut [u8]) -> Result<SessionMaterial, VolumeError> {
-    const MIN: usize = 8 + 1 + 1 + 4 + 8 + 8 + 64;
-    if data.len() < MIN || &data[..8] != SESSION_MAGIC {
+    if data.len() >= 8 && &data[..8] == SESSION_MAGIC_V2 {
+        const HEADER: usize = 8 + 1 + 1 + 1 + 2 + 4 + 8 + 8;
+        if data.len() < HEADER {
+            return Err(VolumeError::Format("corrupt mount session file".into()));
+        }
+        let kind = match data[8] {
+            SESSION_KIND_DC01 => VolumeKind::Dc01,
+            SESSION_KIND_VC => VolumeKind::VeraCrypt,
+            _ => return Err(VolumeError::Format("unknown session volume kind".into())),
+        };
+        let is_hidden = data[9] != 0;
+        let cipher = VolumeCipher::from_id(data[10])
+            .ok_or_else(|| VolumeError::Format("unknown session cipher".into()))?;
+        let key_len = u16::from_le_bytes(data[11..13].try_into().unwrap()) as usize;
+        if key_len != cipher.xts_key_len() || data.len() != HEADER + key_len {
+            return Err(VolumeError::Format(
+                "corrupt mount session key length".into(),
+            ));
+        }
+        let sector_size = u32::from_le_bytes(data[13..17].try_into().unwrap());
+        let data_offset = u64::from_le_bytes(data[17..25].try_into().unwrap());
+        let data_length = u64::from_le_bytes(data[25..33].try_into().unwrap());
+        let master = data[33..33 + key_len].to_vec();
+        return Ok(SessionMaterial {
+            kind,
+            is_hidden,
+            cipher,
+            sector_size,
+            data_offset,
+            data_length,
+            master,
+        });
+    }
+
+    const MIN_V1: usize = 8 + 1 + 1 + 4 + 8 + 8 + 64;
+    if data.len() < MIN_V1 || &data[..8] != SESSION_MAGIC_V1 {
         return Err(VolumeError::Format("corrupt mount session file".into()));
     }
     let kind = match data[8] {
@@ -319,6 +382,7 @@ fn parse_session_blob(data: &mut [u8]) -> Result<SessionMaterial, VolumeError> {
     Ok(SessionMaterial {
         kind,
         is_hidden,
+        cipher: VolumeCipher::Aes256,
         sector_size,
         data_offset,
         data_length,
@@ -346,13 +410,14 @@ fn wipe_session_key(id: &str) -> Result<(), VolumeError> {
 fn write_private_file(path: &Path, data: &[u8]) -> Result<(), VolumeError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
             .open(path)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
         f.write_all(data)?;
         f.sync_all()?;
     }
@@ -369,6 +434,7 @@ fn open_from_session(container: &Path, id: &str) -> Result<MountedVolume, Volume
         container,
         &sess.master,
         sess.kind,
+        sess.cipher,
         sess.sector_size,
         sess.data_offset,
         sess.data_length,
@@ -376,6 +442,25 @@ fn open_from_session(container: &Path, id: &str) -> Result<MountedVolume, Volume
     );
     sess.master.zeroize();
     vol
+}
+
+fn create_private_file(path: &Path) -> Result<File, VolumeError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(f)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(File::create(path)?)
+    }
 }
 
 pub fn format_volume(vol: Arc<Mutex<MountedVolume>>, fs: FsType) -> Result<(), VolumeError> {
@@ -388,11 +473,10 @@ pub fn format_volume(vol: Arc<Mutex<MountedVolume>>, fs: FsType) -> Result<(), V
 
 fn format_ext4_via_temp(vol: Arc<Mutex<MountedVolume>>) -> Result<(), VolumeError> {
     let data_len = vol.lock().unwrap().data_length;
-    let dir = default_mount_state_dir().map_err(|e| VolumeError::Platform(e.to_string()))?;
-    fs::create_dir_all(&dir)?;
+    let dir = state_dir()?;
     let raw = dir.join(format!("fmt-{}.img", std::process::id()));
     {
-        let f = File::create(&raw)?;
+        let f = create_private_file(&raw)?;
         f.set_len(data_len)?;
     }
     let status = Command::new("mkfs.ext4")
@@ -406,7 +490,7 @@ fn format_ext4_via_temp(vol: Arc<Mutex<MountedVolume>>) -> Result<(), VolumeErro
     }
     let mut src = File::open(&raw)?;
     let mut cursor = VolumeCursor::new(Arc::clone(&vol));
-    let mut buf = vec![0u8; 1024 * 1024];
+    let mut buf = Zeroizing::new(vec![0u8; 1024 * 1024]);
     loop {
         let n = src.read(&mut buf)?;
         if n == 0 {
@@ -424,14 +508,11 @@ pub fn export_raw_image(
     raw_path: &Path,
 ) -> Result<(), VolumeError> {
     let data_len = vol.lock().unwrap().data_length;
-    {
-        let f = File::create(raw_path)?;
-        f.set_len(data_len)?;
-    }
-    let mut dst = File::options().write(true).open(raw_path)?;
+    let mut dst = create_private_file(raw_path)?;
+    dst.set_len(data_len)?;
     let mut cursor = VolumeCursor::new(vol);
     cursor.seek(SeekFrom::Start(0))?;
-    let mut buf = vec![0u8; 1024 * 1024];
+    let mut buf = Zeroizing::new(vec![0u8; 1024 * 1024]);
     let mut left = data_len;
     while left > 0 {
         let n = (buf.len() as u64).min(left) as usize;
@@ -450,7 +531,7 @@ pub fn import_raw_image(
     let mut src = File::open(raw_path)?;
     let mut cursor = VolumeCursor::new(vol);
     cursor.seek(SeekFrom::Start(0))?;
-    let mut buf = vec![0u8; 1024 * 1024];
+    let mut buf = Zeroizing::new(vec![0u8; 1024 * 1024]);
     loop {
         let n = src.read(&mut buf)?;
         if n == 0 {
@@ -507,6 +588,13 @@ pub fn linux_mount(
     container: &Path,
     opts: &LinuxMountOptions<'_>,
 ) -> Result<MountState, VolumeError> {
+    validate_mount_id(opts.id)?;
+    if load_mount_state(opts.id)?.is_some() {
+        return Err(VolumeError::Invalid(
+            "mount id is already active — dismount it first or pick another --id",
+        ));
+    }
+
     if opts.mountpoint.exists() {
         let meta = fs::metadata(opts.mountpoint)?;
         if meta.is_dir() {
@@ -523,6 +611,11 @@ pub fn linux_mount(
         }
     } else {
         fs::create_dir_all(opts.mountpoint)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(opts.mountpoint, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let protect = resolve_hidden_protect(container, &opts.open);
@@ -653,6 +746,7 @@ fn extract_dir<IO: Read + Write + Seek>(
         if name == "." || name == ".." {
             continue;
         }
+        validate_fat_entry_name(&name)?;
         let out = dest.join(&name);
         if entry.is_dir() {
             let sub = entry.to_dir();
@@ -699,13 +793,17 @@ fn import_dir<IO: Read + Write + Seek>(
         if name_str.starts_with('.') {
             continue; // skip .devicecryptor-mount and dotfiles
         }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue; // never follow symlinks out of the checkout directory
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             let sub = dir
                 .create_dir(&name_str)
                 .map_err(|e| VolumeError::Format(e.to_string()))?;
             import_dir(&sub, &path)?;
-        } else {
+        } else if ft.is_file() {
             let data = fs::read(&path)?;
             let mut f = dir
                 .create_file(&name_str)
@@ -871,5 +969,54 @@ mod tests {
     fn parse_session_blob_rejects_short() {
         let mut data = b"DCSESS01".to_vec();
         assert!(parse_session_blob(&mut data).is_err());
+        let mut data2 = b"DCSESS02".to_vec();
+        assert!(parse_session_blob(&mut data2).is_err());
+    }
+
+    #[test]
+    fn mount_id_and_fat_entry_validation_block_traversal() {
+        assert!(validate_mount_id("slot1").is_ok());
+        assert!(validate_mount_id("my_vol-2.0").is_ok());
+        assert!(validate_mount_id("").is_err());
+        assert!(validate_mount_id(".hidden").is_err());
+        assert!(validate_mount_id("..").is_err());
+        assert!(validate_mount_id("../evil").is_err());
+        assert!(validate_mount_id("a/b").is_err());
+
+        assert!(validate_fat_entry_name("hello.txt").is_ok());
+        assert!(validate_fat_entry_name("..").is_err());
+        assert!(validate_fat_entry_name("../etc/passwd").is_err());
+        assert!(validate_fat_entry_name("sub/file").is_err());
+        assert!(validate_fat_entry_name("sub\\file").is_err());
+        assert!(validate_fat_entry_name("a\0b").is_err());
+    }
+
+    #[test]
+    fn session_blob_v2_preserves_non_aes_and_cascade_ciphers() {
+        for cipher in [
+            VolumeCipher::Aes256,
+            VolumeCipher::Twofish,
+            VolumeCipher::Camellia,
+            VolumeCipher::Kuznyechik,
+            VolumeCipher::AesTwofish,
+            VolumeCipher::KuznyechikTwofish,
+        ] {
+            let key_len = cipher.xts_key_len();
+            let mut blob = Vec::new();
+            blob.extend_from_slice(SESSION_MAGIC_V2);
+            blob.push(SESSION_KIND_VC);
+            blob.push(0);
+            blob.push(cipher.to_id());
+            blob.extend_from_slice(&(key_len as u16).to_le_bytes());
+            blob.extend_from_slice(&512u32.to_le_bytes());
+            blob.extend_from_slice(&131_072u64.to_le_bytes());
+            blob.extend_from_slice(&1_048_576u64.to_le_bytes());
+            blob.extend(std::iter::repeat_n(0x42u8, key_len));
+
+            let parsed = parse_session_blob(&mut blob).unwrap();
+            assert_eq!(parsed.cipher, cipher);
+            assert_eq!(parsed.master.len(), key_len);
+            assert_eq!(parsed.kind, VolumeKind::VeraCrypt);
+        }
     }
 }

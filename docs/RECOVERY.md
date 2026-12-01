@@ -29,6 +29,13 @@ dc info ./volume.dc
 
 Restore writes only the first 128 KiB. It does not rewrite the backup header at the end of the file.
 
+If you do not have an external `.hdrbak` file, DC01 containers also store embedded backup headers in the last 128 KiB. Restore the matching primary or hidden slot after verifying your password:
+
+```bash
+dc header restore-embedded ./volume.dc
+dc info ./volume.dc
+```
+
 5. Mount with the checkout path. `--live` stays up only while that process is open.
 
 ```bash

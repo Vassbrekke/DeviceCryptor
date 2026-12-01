@@ -89,7 +89,7 @@ pub fn create_dc01_header_at(
     let mut master = SecureBytes::new(64);
     fill_random(master.as_mut_slice()).map_err(|e| Dc01Error::Crypto(e.to_string()))?;
 
-    let mut payload = [0u8; DC01_EFFECTIVE - SALT_SIZE];
+    let mut payload = Zeroizing::new([0u8; DC01_EFFECTIVE - SALT_SIZE]);
     payload[0..4].copy_from_slice(b"DC01");
     LittleEndian::write_u16(&mut payload[4..6], DC01_VERSION);
     LittleEndian::write_u16(&mut payload[6..8], 1); // AES-256-XTS
@@ -130,12 +130,12 @@ pub fn create_dc01_header_at(
     .map_err(|e| Dc01Error::Crypto(e.to_string()))?;
 
     let xts = Aes256Xts::new(header_key.as_ref()).map_err(|e| Dc01Error::Crypto(e.to_string()))?;
-    xts.encrypt_sector(0, &mut payload)
+    xts.encrypt_sector(0, payload.as_mut())
         .map_err(|e| Dc01Error::Crypto(e.to_string()))?;
 
     let mut header = vec![0u8; DC01_EFFECTIVE];
     header[..SALT_SIZE].copy_from_slice(&salt);
-    header[SALT_SIZE..].copy_from_slice(&payload);
+    header[SALT_SIZE..].copy_from_slice(payload.as_ref());
     Ok((header, master))
 }
 
@@ -152,7 +152,7 @@ pub fn seal_dc01_header_with_master(
     let mut salt = [0u8; SALT_SIZE];
     fill_random(&mut salt).map_err(|e| Dc01Error::Crypto(e.to_string()))?;
 
-    let mut payload = [0u8; DC01_EFFECTIVE - SALT_SIZE];
+    let mut payload = Zeroizing::new([0u8; DC01_EFFECTIVE - SALT_SIZE]);
     payload[0..4].copy_from_slice(b"DC01");
     LittleEndian::write_u16(&mut payload[4..6], DC01_VERSION);
     LittleEndian::write_u16(&mut payload[6..8], opened.cipher_id);
@@ -192,12 +192,12 @@ pub fn seal_dc01_header_with_master(
     .map_err(|e| Dc01Error::Crypto(e.to_string()))?;
 
     let xts = Aes256Xts::new(header_key.as_ref()).map_err(|e| Dc01Error::Crypto(e.to_string()))?;
-    xts.encrypt_sector(0, &mut payload)
+    xts.encrypt_sector(0, payload.as_mut())
         .map_err(|e| Dc01Error::Crypto(e.to_string()))?;
 
     let mut header = vec![0u8; DC01_EFFECTIVE];
     header[..SALT_SIZE].copy_from_slice(&salt);
-    header[SALT_SIZE..].copy_from_slice(&payload);
+    header[SALT_SIZE..].copy_from_slice(payload.as_ref());
     Ok(header)
 }
 
@@ -313,17 +313,24 @@ fn parse_dc01_payload_in_place(
         return Err(Dc01Error::Auth);
     }
 
+    let cipher_id = LittleEndian::read_u16(&payload[6..8]);
+    let kdf_id = LittleEndian::read_u16(&payload[8..10]);
+    let sector_size = LittleEndian::read_u32(&payload[24..28]);
+    if cipher_id != 1 || kdf_id != 1 || (sector_size != 512 && sector_size != 4096) {
+        return Err(Dc01Error::Invalid);
+    }
+
     let mut master = SecureBytes::new(64);
     master.as_mut_slice().copy_from_slice(&payload[96..160]);
 
     Ok(Dc01Header {
-        cipher_id: LittleEndian::read_u16(&payload[6..8]),
-        kdf_id: LittleEndian::read_u16(&payload[8..10]),
+        cipher_id,
+        kdf_id,
         flags: LittleEndian::read_u16(&payload[10..12]),
         time_cost: stored_time,
         memory_kib: stored_mem,
         parallelism: stored_par,
-        sector_size: LittleEndian::read_u32(&payload[24..28]),
+        sector_size,
         volume_data_size: LittleEndian::read_u64(&payload[28..36]),
         encrypted_area_start: LittleEndian::read_u64(&payload[36..44]),
         encrypted_area_length: LittleEndian::read_u64(&payload[44..52]),
@@ -411,5 +418,32 @@ mod tests {
     fn parse_payload_rejects_zeros_without_a_kdf() {
         let payload = [0u8; DC01_EFFECTIVE - SALT_SIZE];
         assert!(parse_dc01_payload(&payload, 3, 64 * 1024, 4).is_err());
+    }
+
+    #[test]
+    fn parse_payload_rejects_invalid_sector_size_and_ids() {
+        let build = |cipher_id: u16, kdf_id: u16, sector_size: u32| {
+            let mut p = [0u8; DC01_EFFECTIVE - SALT_SIZE];
+            p[0..4].copy_from_slice(b"DC01");
+            LittleEndian::write_u16(&mut p[4..6], DC01_VERSION);
+            LittleEndian::write_u16(&mut p[6..8], cipher_id);
+            LittleEndian::write_u16(&mut p[8..10], kdf_id);
+            LittleEndian::write_u32(&mut p[12..16], 3);
+            LittleEndian::write_u32(&mut p[16..20], 64 * 1024);
+            LittleEndian::write_u32(&mut p[20..24], 4);
+            LittleEndian::write_u32(&mut p[24..28], sector_size);
+            let mut h = Hasher::new();
+            h.update(&p[0..64]);
+            h.update(&[0u8; 32]);
+            h.update(&p[96..]);
+            p[64..96].copy_from_slice(h.finalize().as_bytes());
+            p
+        };
+        assert!(parse_dc01_payload(&build(1, 1, 512), 3, 64 * 1024, 4).is_ok());
+        assert!(parse_dc01_payload(&build(1, 1, 4096), 3, 64 * 1024, 4).is_ok());
+        assert!(parse_dc01_payload(&build(2, 1, 512), 3, 64 * 1024, 4).is_err());
+        assert!(parse_dc01_payload(&build(1, 2, 512), 3, 64 * 1024, 4).is_err());
+        assert!(parse_dc01_payload(&build(1, 1, 0), 3, 64 * 1024, 4).is_err());
+        assert!(parse_dc01_payload(&build(1, 1, 1024), 3, 64 * 1024, 4).is_err());
     }
 }

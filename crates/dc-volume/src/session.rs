@@ -109,6 +109,29 @@ pub fn create_container(path: &Path, opts: &CreateOptions<'_>) -> Result<(), Vol
     create_container_with_progress(path, opts, &mut |_, _| {})
 }
 
+fn validate_geometry(
+    sector_size: u32,
+    data_offset: u64,
+    data_length: u64,
+    file_len: u64,
+) -> Result<(), VolumeError> {
+    if !(512..=65_536).contains(&sector_size) || sector_size % 16 != 0 {
+        return Err(VolumeError::Invalid("invalid sector size"));
+    }
+    if data_length == 0 {
+        return Err(VolumeError::Invalid("empty data area"));
+    }
+    let end = data_offset
+        .checked_add(data_length)
+        .ok_or(VolumeError::Invalid("volume geometry overflow"))?;
+    if file_len > 0 && end > file_len {
+        return Err(VolumeError::Invalid(
+            "volume data area exceeds container size",
+        ));
+    }
+    Ok(())
+}
+
 /// Create a container, reporting wipe progress as `(bytes_written, total_size)`.
 ///
 /// Sparse creates report a single `(size, size)` tick. Random wipes report after each chunk.
@@ -117,11 +140,19 @@ pub fn create_container_with_progress(
     opts: &CreateOptions<'_>,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), VolumeError> {
+    if opts.sector_size != 512 && opts.sector_size != 4096 {
+        return Err(VolumeError::Invalid("sector size must be 512 or 4096"));
+    }
     if opts.size < DATA_OFFSET + opts.sector_size as u64 + HEADER_SLOT_SIZE * 2 {
         return Err(VolumeError::Invalid("size too small"));
     }
     if opts.password.is_empty() {
         return Err(VolumeError::Invalid("password required"));
+    }
+    if opts.hidden_size.is_some() {
+        return Err(VolumeError::Invalid(
+            "use create_container_with_hidden for hidden volumes",
+        ));
     }
 
     let data_size = opts.size - DATA_OFFSET - HEADER_SLOT_SIZE * 2;
@@ -168,28 +199,9 @@ pub fn create_container_with_progress(
     slot[..header.len()].copy_from_slice(&header);
     file.write_all(&slot)?;
 
-    // Hidden header slot
+    // Hidden header slot (random padding until a hidden volume is placed)
     let mut hidden_slot = vec![0u8; HEADER_SLOT_SIZE as usize];
     fill_random(&mut hidden_slot).map_err(|e| VolumeError::Crypto(e.to_string()))?;
-
-    if let Some(hidden_size) = opts.hidden_size {
-        if hidden_size >= data_size {
-            return Err(VolumeError::Invalid("hidden volume too large"));
-        }
-        let (hh, _) = create_dc01_header(
-            &dc_opts,
-            hidden_size,
-            opts.sector_size,
-            opts.time_cost,
-            opts.memory_kib,
-            opts.parallelism,
-        )
-        .map_err(|e| VolumeError::Format(e.to_string()))?;
-        // Note: real hidden volumes use a different password; caller should pass via API later.
-        // For parity scaffold we embed a second header with same password (tests use distinct flow).
-        hidden_slot[..hh.len()].copy_from_slice(&hh);
-        let _ = HIDDEN_HEADER_OFFSET;
-    }
     file.write_all(&hidden_slot)?;
 
     // Backup headers at end
@@ -224,11 +236,18 @@ pub fn create_container_with_hidden_progress(
     hidden_size: u64,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), VolumeError> {
-    create_container_with_progress(path, outer, progress)?;
+    if hidden_password.is_empty() {
+        return Err(VolumeError::Invalid("hidden password required"));
+    }
+    if outer.size < DATA_OFFSET + outer.sector_size as u64 + HEADER_SLOT_SIZE * 2 {
+        return Err(VolumeError::Invalid("size too small"));
+    }
     let data_size = outer.size - DATA_OFFSET - HEADER_SLOT_SIZE * 2;
     if hidden_size == 0 || hidden_size >= data_size {
         return Err(VolumeError::Invalid("hidden volume too large"));
     }
+    create_container_with_progress(path, outer, progress)?;
+
     // Hidden data occupies the end of the outer data area (VeraCrypt-compatible geometry).
     let enc_start = DATA_OFFSET + (data_size - hidden_size);
     let dc_opts = Dc01OpenOptions {
@@ -250,17 +269,20 @@ pub fn create_container_with_hidden_progress(
     .map_err(|e| VolumeError::Format(e.to_string()))?;
 
     let mut file = FsOpenOptions::new().write(true).read(true).open(path)?;
-    file.seek(SeekFrom::Start(HIDDEN_HEADER_OFFSET))?;
-    let mut hidden_slot = vec![0u8; HEADER_SLOT_SIZE as usize];
-    fill_random(&mut hidden_slot).map_err(|e| VolumeError::Crypto(e.to_string()))?;
-    hidden_slot[..hh.len()].copy_from_slice(&hh);
-    file.write_all(&hidden_slot)?;
+    for off in [HIDDEN_HEADER_OFFSET, outer.size - HEADER_SLOT_SIZE] {
+        file.seek(SeekFrom::Start(off))?;
+        let mut hidden_slot = vec![0u8; HEADER_SLOT_SIZE as usize];
+        fill_random(&mut hidden_slot).map_err(|e| VolumeError::Crypto(e.to_string()))?;
+        hidden_slot[..hh.len()].copy_from_slice(&hh);
+        file.write_all(&hidden_slot)?;
+    }
     file.sync_all()?;
     Ok(())
 }
 
 pub fn open_container(path: &Path, opts: &OpenOptions<'_>) -> Result<MountedVolume, VolumeError> {
     let mut file = FsOpenOptions::new().read(true).write(true).open(path)?;
+    let file_len = file.metadata()?.len();
     let mut header = [0u8; 512];
     file.read_exact(&mut header)?;
 
@@ -270,6 +292,12 @@ pub fn open_container(path: &Path, opts: &OpenOptions<'_>) -> Result<MountedVolu
     };
 
     if let Ok(h) = open_dc01_header(&header, &dc_opts) {
+        validate_geometry(
+            h.sector_size,
+            h.encrypted_area_start,
+            h.encrypted_area_length,
+            file_len,
+        )?;
         let xts = DiskXts::Aes(Box::new(
             Aes256Xts::new(h.master_key.as_slice())
                 .map_err(|e| VolumeError::Crypto(e.to_string()))?,
@@ -297,31 +325,34 @@ pub fn open_container(path: &Path, opts: &OpenOptions<'_>) -> Result<MountedVolu
         prf: opts.prf,
     };
     if let Ok(h) = try_open_veracrypt_header(&header, &vc_opts) {
+        let sector = if h.sector_size == 0 {
+            512
+        } else {
+            h.sector_size
+        };
+        let data_offset = if h.encrypted_area_start != 0 {
+            h.encrypted_area_start
+        } else {
+            VC_DATA_OFFSET_FALLBACK
+        };
+        let data_length = if h.encrypted_area_length != 0 {
+            h.encrypted_area_length
+        } else {
+            h.volume_size
+        };
+        validate_geometry(sector, data_offset, data_length, file_len)?;
         let n = h.cipher.xts_key_len();
         let key = &h.master_keys.as_slice()[..n.min(h.master_keys.len())];
         let mut key_bytes = SecureBytes::new(n);
         key_bytes.as_mut_slice().copy_from_slice(key);
         let xts = DiskXts::open(h.cipher, key_bytes.as_slice())
             .map_err(|e| VolumeError::Crypto(e.to_string()))?;
-        let sector = if h.sector_size == 0 {
-            512
-        } else {
-            h.sector_size
-        };
         return Ok(MountedVolume {
             path: path.to_path_buf(),
             kind: VolumeKind::VeraCrypt,
             sector_size: sector,
-            data_offset: if h.encrypted_area_start != 0 {
-                h.encrypted_area_start
-            } else {
-                VC_DATA_OFFSET_FALLBACK
-            },
-            data_length: if h.encrypted_area_length != 0 {
-                h.encrypted_area_length
-            } else {
-                h.volume_size
-            },
+            data_offset,
+            data_length,
             is_hidden: h.hidden_volume_size != 0,
             hidden_protect_size: 0,
             cipher: h.cipher,
@@ -336,31 +367,34 @@ pub fn open_container(path: &Path, opts: &OpenOptions<'_>) -> Result<MountedVolu
     file.seek(SeekFrom::Start(HIDDEN_HEADER_OFFSET))?;
     if file.read_exact(&mut header).is_ok() {
         if let Ok(h) = try_open_veracrypt_header(&header, &vc_opts) {
+            let sector = if h.sector_size == 0 {
+                512
+            } else {
+                h.sector_size
+            };
+            let data_offset = if h.encrypted_area_start != 0 {
+                h.encrypted_area_start
+            } else {
+                VC_DATA_OFFSET_FALLBACK
+            };
+            let data_length = if h.encrypted_area_length != 0 {
+                h.encrypted_area_length
+            } else {
+                h.volume_size
+            };
+            validate_geometry(sector, data_offset, data_length, file_len)?;
             let n = h.cipher.xts_key_len();
             let key = &h.master_keys.as_slice()[..n.min(h.master_keys.len())];
             let mut key_bytes = SecureBytes::new(n);
             key_bytes.as_mut_slice().copy_from_slice(key);
             let xts = DiskXts::open(h.cipher, key_bytes.as_slice())
                 .map_err(|e| VolumeError::Crypto(e.to_string()))?;
-            let sector = if h.sector_size == 0 {
-                512
-            } else {
-                h.sector_size
-            };
             return Ok(MountedVolume {
                 path: path.to_path_buf(),
                 kind: VolumeKind::VeraCrypt,
                 sector_size: sector,
-                data_offset: if h.encrypted_area_start != 0 {
-                    h.encrypted_area_start
-                } else {
-                    VC_DATA_OFFSET_FALLBACK
-                },
-                data_length: if h.encrypted_area_length != 0 {
-                    h.encrypted_area_length
-                } else {
-                    h.volume_size
-                },
+                data_offset,
+                data_length,
                 is_hidden: true,
                 hidden_protect_size: 0,
                 cipher: h.cipher,
@@ -493,6 +527,7 @@ fn try_open_at(
     is_hidden: bool,
 ) -> Result<MountedVolume, VolumeError> {
     let mut file = FsOpenOptions::new().read(true).write(true).open(path)?;
+    let file_len = file.metadata()?.len();
     file.seek(SeekFrom::Start(offset))?;
     let mut header = [0u8; 512];
     file.read_exact(&mut header)?;
@@ -501,6 +536,12 @@ fn try_open_at(
         keyfiles: opts.keyfiles,
     };
     let h = open_dc01_header(&header, &dc_opts).map_err(|_| VolumeError::Auth)?;
+    validate_geometry(
+        h.sector_size,
+        h.encrypted_area_start,
+        h.encrypted_area_length,
+        file_len,
+    )?;
     let xts = DiskXts::Aes(Box::new(
         Aes256Xts::new(h.master_key.as_slice()).map_err(|e| VolumeError::Crypto(e.to_string()))?,
     ));
@@ -520,16 +561,36 @@ fn try_open_at(
     })
 }
 
+fn sector_file_offset(
+    vol: &MountedVolume,
+    start_sector: u64,
+    len: usize,
+) -> Result<u64, VolumeError> {
+    let ss = vol.sector_size as u64;
+    if ss == 0 || (len as u64) % ss != 0 {
+        return Err(VolumeError::Invalid("buffer not sector-aligned"));
+    }
+    let rel = start_sector
+        .checked_mul(ss)
+        .ok_or(VolumeError::Invalid("sector offset overflow"))?;
+    let end = rel
+        .checked_add(len as u64)
+        .ok_or(VolumeError::Invalid("sector length overflow"))?;
+    if end > vol.data_length {
+        return Err(VolumeError::Invalid("sector range out of bounds"));
+    }
+    vol.data_offset
+        .checked_add(rel)
+        .ok_or(VolumeError::Invalid("file offset overflow"))
+}
+
 pub fn read_sectors(
     vol: &mut MountedVolume,
     start_sector: u64,
     buf: &mut [u8],
 ) -> Result<(), VolumeError> {
+    let offset = sector_file_offset(vol, start_sector, buf.len())?;
     let ss = vol.sector_size as u64;
-    if buf.len() as u64 % ss != 0 {
-        return Err(VolumeError::Invalid("buffer not sector-aligned"));
-    }
-    let offset = vol.data_offset + start_sector * ss;
     vol.file.seek(SeekFrom::Start(offset))?;
     vol.file.read_exact(buf)?;
     let sectors = buf.len() as u64 / ss;
@@ -548,10 +609,8 @@ pub fn write_sectors(
     start_sector: u64,
     buf: &[u8],
 ) -> Result<(), VolumeError> {
+    let offset = sector_file_offset(vol, start_sector, buf.len())?;
     let ss = vol.sector_size as u64;
-    if buf.len() as u64 % ss != 0 {
-        return Err(VolumeError::Invalid("buffer not sector-aligned"));
-    }
     let mut tmp = buf.to_vec();
     let sectors = tmp.len() as u64 / ss;
     for i in 0..sectors {
@@ -561,7 +620,6 @@ pub fn write_sectors(
             .encrypt_sector(vol.data_unit(start_sector + i), &mut tmp[start..end])
             .map_err(|e| VolumeError::Crypto(e.to_string()))?;
     }
-    let offset = vol.data_offset + start_sector * ss;
     vol.file.seek(SeekFrom::Start(offset))?;
     vol.file.write_all(&tmp)?;
     tmp.zeroize();
@@ -574,25 +632,26 @@ pub fn dismount_session(vol: MountedVolume) {
 
 /// Re-open a container using a previously unlocked master key (no password).
 /// Used for passwordless dismount/checkin after mount cached the session key.
+#[allow(clippy::too_many_arguments)]
 pub fn open_with_master_key(
     path: &Path,
     master_key: &[u8],
     kind: VolumeKind,
+    cipher: VolumeCipher,
     sector_size: u32,
     data_offset: u64,
     data_length: u64,
     is_hidden: bool,
 ) -> Result<MountedVolume, VolumeError> {
-    if master_key.len() != 64 {
-        return Err(VolumeError::Invalid("master key must be 64 bytes"));
-    }
-    if sector_size == 0 || sector_size % 16 != 0 {
-        return Err(VolumeError::Invalid("invalid sector size"));
+    if master_key.len() != cipher.xts_key_len() {
+        return Err(VolumeError::Invalid(
+            "master key length does not match cipher",
+        ));
     }
     let file = FsOpenOptions::new().read(true).write(true).open(path)?;
-    let xts = DiskXts::Aes(Box::new(
-        Aes256Xts::new(master_key).map_err(|e| VolumeError::Crypto(e.to_string()))?,
-    ));
+    let file_len = file.metadata()?.len();
+    validate_geometry(sector_size, data_offset, data_length, file_len)?;
+    let xts = DiskXts::open(cipher, master_key).map_err(|e| VolumeError::Crypto(e.to_string()))?;
     Ok(MountedVolume {
         path: path.to_path_buf(),
         kind,
@@ -601,8 +660,8 @@ pub fn open_with_master_key(
         data_length,
         is_hidden,
         hidden_protect_size: 0,
-        cipher: VolumeCipher::Aes256,
-        kdf: "unknown",
+        cipher,
+        kdf: "session",
         file,
         xts,
         master: SecureBytes::from_slice(master_key),
@@ -651,6 +710,11 @@ mod tests {
         let mut out = vec![0u8; 512];
         read_sectors(&mut vol, 0, &mut out).unwrap();
         assert_eq!(&out[0..4], b"DC!!");
+        // Out-of-bounds sector I/O must fail closed.
+        let past_end = vol.data_length / vol.sector_size as u64;
+        assert!(read_sectors(&mut vol, past_end, &mut out).is_err());
+        assert!(write_sectors(&mut vol, past_end, &sector).is_err());
+        assert!(read_sectors(&mut vol, u64::MAX, &mut out).is_err());
         let _ = std::fs::remove_file(path);
     }
 

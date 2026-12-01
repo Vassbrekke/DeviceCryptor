@@ -6,15 +6,17 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-DC="${DC:-$ROOT/target/debug/dc}"
 # Always rebuild so the harness exercises the current tree (not a stale binary).
 echo "building dc…"
-cargo build -p dc-cli
-DC="$ROOT/target/debug/dc"
+cargo build --release -p dc-cli
+DC="${DC:-$CARGO_TARGET_DIR/release/dc}"
 
 WORKDIR="${WORKDIR:-$ROOT/testdata/linux-e2e}"
 rm -rf "$WORKDIR"
-mkdir -p "$WORKDIR"/{mnt,mnt2,mnt-outer,mnt-hidden,mnt-ch}
+mkdir -p "$WORKDIR"/{mnt,mnt2,mnt-outer,mnt-hidden,mnt-ch,state,config}
+chmod 700 "$WORKDIR/state" "$WORKDIR/config"
+export XDG_STATE_HOME="$WORKDIR/state"
+export XDG_CONFIG_HOME="$WORKDIR/config"
 
 PASS='linux-e2e-pass-phrase'
 HPASS='hidden-e2e-pass-phrase'
@@ -66,6 +68,56 @@ grep -q 'hello from linux e2e' "$WORKDIR/mnt-ch/readme.txt"
 "$DC" info "$WORKDIR/vol.dc" --password "$PASS" --keyfile "$KF" >/dev/null
 echo "ok (chpasswd + header backup/restore)"
 
+echo "== duplicate mount id rejected =="
+"$DC" mount "$WORKDIR/vol.dc" "$WORKDIR/mnt" --password "$PASS" --keyfile "$KF" --id e2e-dup
+if "$DC" mount "$WORKDIR/vol.dc" "$WORKDIR/mnt2" --password "$PASS" --keyfile "$KF" --id e2e-dup 2>/dev/null; then
+  echo "ERROR: duplicate mount id should fail" >&2
+  exit 1
+fi
+"$DC" dismount --id e2e-dup
+echo "ok (duplicate mount id rejected)"
+
+echo "== embedded backup header recovery =="
+# Note: chpasswd updated the embedded backup to $NEWPASS, while `header restore`
+# intentionally restored only the front 128 KiB (back to $PASS), leaving the
+# embedded backup intact at $NEWPASS.
+python3 -c '
+p = "'"$WORKDIR"'/vol.dc"
+with open(p, "r+b") as f:
+    f.seek(80)
+    b = f.read(1)
+    f.seek(80)
+    f.write(bytes([b[0] ^ 0xff]))
+'
+if "$DC" info "$WORKDIR/vol.dc" --password "$PASS" --keyfile "$KF" 2>/dev/null; then
+  echo "ERROR: flipped primary header should fail" >&2
+  exit 1
+fi
+DC_PW="$NEWPASS" "$DC" header restore-embedded "$WORKDIR/vol.dc" --password-env DC_PW --keyfile "$KF"
+DC_PW="$NEWPASS" "$DC" info "$WORKDIR/vol.dc" --password-env DC_PW --keyfile "$KF" >/dev/null
+echo "ok (embedded backup header restore + --password-env)"
+
+echo "== ML-KEM keywrap + tamper rejection =="
+"$DC" keywrap gen --ek "$WORKDIR/ek.bin" --dk "$WORKDIR/dk.bin"
+dd if=/dev/urandom of="$WORKDIR/secret.bin" bs=32 count=1 status=none
+"$DC" keywrap wrap --ek "$WORKDIR/ek.bin" --infile "$WORKDIR/secret.bin" --outfile "$WORKDIR/secret.wrap"
+"$DC" keywrap unwrap --dk "$WORKDIR/dk.bin" --infile "$WORKDIR/secret.wrap" --outfile "$WORKDIR/secret.out"
+cmp -s "$WORKDIR/secret.bin" "$WORKDIR/secret.out"
+cp "$WORKDIR/secret.wrap" "$WORKDIR/secret.bad.wrap"
+python3 -c '
+p = "'"$WORKDIR"'/secret.bad.wrap"
+with open(p, "r+b") as f:
+    f.seek(-1, 2)
+    b = f.read(1)
+    f.seek(-1, 2)
+    f.write(bytes([b[0] ^ 0x01]))
+'
+if "$DC" keywrap unwrap --dk "$WORKDIR/dk.bin" --infile "$WORKDIR/secret.bad.wrap" --outfile "$WORKDIR/secret.bad.out" 2>/dev/null; then
+  echo "ERROR: tampered keywrap should fail" >&2
+  exit 1
+fi
+echo "ok (ML-KEM authenticated wrap/unwrap)"
+
 echo "== hidden volume =="
 "$DC" create "$WORKDIR/hidden.dc" --size 32M --password "$PASS" --fs fat32 \
   --hidden-size 8M --hidden-password "$HPASS"
@@ -88,7 +140,7 @@ fi
 "$DC" dismount --id outer2
 
 echo "== unit tests =="
-cargo test -p dc-crypto -p dc-format -p dc-volume -p dc-cli -- --test-threads=1
+cargo test --release -p dc-crypto -p dc-format -p dc-volume -p dc-platform -p dc-cli -- --test-threads=1
 
 echo
 echo "ALL LINUX E2E CHECKS PASSED"

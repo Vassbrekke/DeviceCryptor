@@ -3,6 +3,8 @@
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
 
+use zeroize::Zeroizing;
+
 use crate::session::{read_sectors, write_sectors, MountedVolume};
 use crate::VolumeError;
 
@@ -64,10 +66,10 @@ impl VolumeCursor {
         }
         let want = (buf.len() as u64).min(data_len - offset) as usize;
         let start_sector = offset / ss;
-        let end_off = offset + want as u64;
+        let end_off = offset.saturating_add(want as u64);
         let end_sector = end_off.div_ceil(ss);
         let n_sectors = (end_sector - start_sector) as usize;
-        let mut tmp = vec![0u8; n_sectors * vol.sector_size as usize];
+        let mut tmp = Zeroizing::new(vec![0u8; n_sectors * vol.sector_size as usize]);
         read_sectors(&mut vol, start_sector, &mut tmp).map_err(vol_err)?;
         let skip = (offset % ss) as usize;
         buf[..want].copy_from_slice(&tmp[skip..skip + want]);
@@ -90,10 +92,10 @@ impl VolumeCursor {
         }
         let want = (buf.len() as u64).min(data_len - offset) as usize;
         let start_sector = offset / ss;
-        let end_off = offset + want as u64;
+        let end_off = offset.saturating_add(want as u64);
         let end_sector = end_off.div_ceil(ss);
         let n_sectors = (end_sector - start_sector) as usize;
-        let mut tmp = vec![0u8; n_sectors * vol.sector_size as usize];
+        let mut tmp = Zeroizing::new(vec![0u8; n_sectors * vol.sector_size as usize]);
         read_sectors(&mut vol, start_sector, &mut tmp).map_err(vol_err)?;
         let skip = (offset % ss) as usize;
         tmp[skip..skip + want].copy_from_slice(&buf[..want]);
@@ -131,17 +133,17 @@ impl Seek for VolumeCursor {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let len = self.data_length();
         let next = match pos {
-            SeekFrom::Start(p) => p as i64,
-            SeekFrom::End(p) => len as i64 + p,
-            SeekFrom::Current(p) => self.pos as i64 + p,
+            SeekFrom::Start(p) => Some(p),
+            SeekFrom::End(p) => len.checked_add_signed(p),
+            SeekFrom::Current(p) => self.pos.checked_add_signed(p),
         };
-        if next < 0 {
+        let Some(next) = next else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "seek before start",
+                "seek out of range",
             ));
-        }
-        self.pos = next as u64;
+        };
+        self.pos = next;
         Ok(self.pos)
     }
 }

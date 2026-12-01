@@ -134,7 +134,8 @@ pub fn derive_header_key_argon2id(
     argon
         .hash_password_into(&pwd, salt, derived.as_mut())
         .map_err(|_| KdfError::Argon2)?;
-    out[..HEADER_XTS_KEY_SIZE].copy_from_slice(&derived[..HEADER_XTS_KEY_SIZE]);
+    let n = out.len().min(VERACRYPT_ARGON2_OUT);
+    out[..n].copy_from_slice(&derived[..n]);
     Ok(())
 }
 
@@ -240,6 +241,8 @@ fn hmac_blake2s(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&outer);
     block_key.zeroize();
+    ipad.zeroize();
+    opad.zeroize();
     out
 }
 

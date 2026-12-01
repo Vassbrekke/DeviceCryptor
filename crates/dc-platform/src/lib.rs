@@ -43,16 +43,16 @@ pub fn ensure_parent_dir(path: &Path) -> Result<(), PlatformError> {
     Ok(())
 }
 
-/// Favorites store path (~/.config/devicecryptor/favorites.json or %APPDATA%).
+/// Favorites store path ($XDG_CONFIG_HOME/devicecryptor/favorites.json or ~/.config/devicecryptor/favorites.json).
 pub fn favorites_path() -> Result<PathBuf, PlatformError> {
     #[cfg(unix)]
     {
-        let home = std::env::var_os("HOME")
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .ok_or_else(|| PlatformError::Message("HOME not set".into()))?;
-        Ok(PathBuf::from(home)
-            .join(".config")
-            .join("devicecryptor")
-            .join("favorites.json"))
+        Ok(base.join("devicecryptor").join("favorites.json"))
     }
     #[cfg(windows)]
     {
@@ -72,12 +72,14 @@ pub fn favorites_path() -> Result<PathBuf, PlatformError> {
 pub fn default_mount_state_dir() -> Result<PathBuf, PlatformError> {
     #[cfg(unix)]
     {
-        let home = std::env::var_os("HOME")
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
+            })
             .ok_or_else(|| PlatformError::Message("HOME not set".into()))?;
-        Ok(PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("devicecryptor"))
+        Ok(base.join("devicecryptor"))
     }
     #[cfg(windows)]
     {

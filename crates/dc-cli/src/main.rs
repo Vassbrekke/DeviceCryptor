@@ -15,7 +15,8 @@ use dc_volume::{
     add_favorite, backup_headers, change_password, create_container, create_container_with_hidden,
     create_container_with_hidden_progress, create_container_with_progress, dismount_session,
     inspect_header_backup, list_favorites, open_container, remove_favorite, restore_headers,
-    unlock_header, CreateOptions, Favorite, FsType, OpenOptions, VolumeKind,
+    restore_headers_from_embedded, unlock_header, CreateOptions, Favorite, FsType, OpenOptions,
+    VolumeKind,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -45,6 +46,8 @@ enum Commands {
         #[arg(long)]
         password: Option<String>,
         #[arg(long)]
+        password_env: Option<String>,
+        #[arg(long)]
         keyfile: Vec<PathBuf>,
         /// Filesystem: fat32 (default, unprivileged mount) | ext4 (needs root to mount) | none
         #[arg(long, default_value = "fat32")]
@@ -53,6 +56,8 @@ enum Commands {
         hidden_size: Option<u64>,
         #[arg(long)]
         hidden_password: Option<String>,
+        #[arg(long)]
+        hidden_password_env: Option<String>,
         /// Fill data area with random (slow, more deniable)
         #[arg(long, default_value_t = false)]
         wipe: bool,
@@ -82,6 +87,8 @@ enum Commands {
         protect_hidden: bool,
         #[arg(long)]
         hidden_password: Option<String>,
+        #[arg(long)]
+        hidden_password_env: Option<String>,
         /// Live FUSE mount. Edits write through. This command stays running.
         #[arg(long, default_value_t = false)]
         live: bool,
@@ -115,6 +122,8 @@ enum Commands {
         password_env: Option<String>,
         #[arg(long)]
         new_password: Option<String>,
+        #[arg(long)]
+        new_password_env: Option<String>,
         #[arg(long)]
         keyfile: Vec<PathBuf>,
         /// Keyfiles that will apply after the change (default: same as --keyfile)
@@ -191,6 +200,16 @@ enum HeaderCmd {
     },
     /// Restore primary+hidden header slots from a backup file
     Restore { container: PathBuf, infile: PathBuf },
+    /// Restore a damaged DC01 header from the volume's own embedded backup slot
+    RestoreEmbedded {
+        container: PathBuf,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        password_env: Option<String>,
+        #[arg(long)]
+        keyfile: Vec<PathBuf>,
+    },
     /// Check a header backup file without writing to a container
     Check { infile: PathBuf },
 }
@@ -301,11 +320,12 @@ fn read_password(
 
 fn read_password_confirmed(
     opt: Option<String>,
+    password_env: Option<String>,
     prompt: &str,
     confirm_prompt: &str,
 ) -> Result<Zeroizing<String>> {
-    if let Some(p) = opt {
-        return Ok(Zeroizing::new(p));
+    if opt.is_some() || password_env.is_some() {
+        return read_password(opt, password_env, prompt);
     }
     let a = read_password(None, None, prompt)?;
     let b = read_password(None, None, confirm_prompt)?;
@@ -315,10 +335,12 @@ fn read_password_confirmed(
     Ok(a)
 }
 
-fn load_keyfiles(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>> {
+fn load_keyfiles(paths: &[PathBuf]) -> Result<Vec<Zeroizing<Vec<u8>>>> {
     let mut out = Vec::new();
     for p in paths {
-        out.push(fs::read(p).with_context(|| format!("read keyfile {}", p.display()))?);
+        out.push(Zeroizing::new(
+            fs::read(p).with_context(|| format!("read keyfile {}", p.display()))?,
+        ));
     }
     Ok(out)
 }
@@ -338,12 +360,7 @@ fn parse_prf(s: &str) -> Result<Option<PrfId>> {
     }
 }
 
-fn write_keyfile(path: &std::path::Path, bytes: u32) -> Result<()> {
-    if bytes == 0 || bytes > 1024 * 1024 {
-        bail!("--bytes must be 1..=1048576");
-    }
-    let mut buf = vec![0u8; bytes as usize];
-    fill_random(&mut buf).map_err(|e| anyhow::anyhow!("rng: {e}"))?;
+fn write_private_file(path: &std::path::Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -351,21 +368,31 @@ fn write_keyfile(path: &std::path::Path, bytes: u32) -> Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
             .open(path)?;
-        f.write_all(&buf)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        f.write_all(data)?;
         f.sync_all()?;
     }
     #[cfg(not(unix))]
     {
-        fs::write(path, &buf)?;
+        fs::write(path, data)?;
     }
-    buf.zeroize();
+    Ok(())
+}
+
+fn write_keyfile(path: &std::path::Path, bytes: u32) -> Result<()> {
+    if bytes == 0 || bytes > 1024 * 1024 {
+        bail!("--bytes must be 1..=1048576");
+    }
+    let mut buf = Zeroizing::new(vec![0u8; bytes as usize]);
+    fill_random(buf.as_mut()).map_err(|e| anyhow::anyhow!("rng: {e}"))?;
+    write_private_file(path, &buf)?;
     Ok(())
 }
 
@@ -386,13 +413,20 @@ fn run() -> Result<()> {
             path,
             size,
             password,
+            password_env,
             keyfile,
             fs,
             hidden_size,
             hidden_password,
+            hidden_password_env,
             wipe,
         } => {
-            let pw = read_password_confirmed(password, "Password: ", "Confirm password: ")?;
+            let pw = read_password_confirmed(
+                password,
+                password_env,
+                "Password: ",
+                "Confirm password: ",
+            )?;
             let kfs = load_keyfiles(&keyfile)?;
             let kf_refs: Vec<&[u8]> = kfs.iter().map(|v| v.as_slice()).collect();
             let opts = CreateOptions {
@@ -409,6 +443,7 @@ fn run() -> Result<()> {
             let hp = if hidden_size.is_some() {
                 Some(read_password_confirmed(
                     hidden_password,
+                    hidden_password_env,
                     "Hidden password: ",
                     "Confirm hidden password: ",
                 )?)
@@ -512,12 +547,17 @@ fn run() -> Result<()> {
             fs,
             protect_hidden,
             hidden_password,
+            hidden_password_env,
             live,
         } => {
             let pw = read_password(password, password_env, "Password: ")?;
             let prf = parse_prf(&prf)?;
             let hp = if protect_hidden {
-                Some(read_password(hidden_password, None, "Hidden password: ")?)
+                Some(read_password(
+                    hidden_password,
+                    hidden_password_env,
+                    "Hidden password: ",
+                )?)
             } else {
                 None
             };
@@ -575,6 +615,9 @@ fn run() -> Result<()> {
                             break;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    if load_mount_state(&id).ok().flatten().is_some() {
+                        let _ = linux_dismount(&id);
                     }
                 } else if st.backend == "fat-checkout" {
                     println!(
@@ -644,12 +687,17 @@ fn run() -> Result<()> {
             password,
             password_env,
             new_password,
+            new_password_env,
             keyfile,
             new_keyfile,
         } => {
             let old = read_password(password, password_env, "Current password: ")?;
-            let new =
-                read_password_confirmed(new_password, "New password: ", "Confirm new password: ")?;
+            let new = read_password_confirmed(
+                new_password,
+                new_password_env,
+                "New password: ",
+                "Confirm new password: ",
+            )?;
             let kfs = load_keyfiles(&keyfile)?;
             let kf_refs: Vec<&[u8]> = kfs.iter().map(|v| v.as_slice()).collect();
             let new_kfs = if new_keyfile.is_empty() {
@@ -690,6 +738,32 @@ fn run() -> Result<()> {
                     infile.display()
                 );
             }
+            HeaderCmd::RestoreEmbedded {
+                container,
+                password,
+                password_env,
+                keyfile,
+            } => {
+                let pw = read_password(password, password_env, "Password: ")?;
+                let kfs = load_keyfiles(&keyfile)?;
+                let kf_refs: Vec<&[u8]> = kfs.iter().map(|v| v.as_slice()).collect();
+                let is_hidden = restore_headers_from_embedded(
+                    &container,
+                    &OpenOptions {
+                        password: pw.as_bytes(),
+                        keyfiles: &kf_refs,
+                        pim: 0,
+                        prf: None,
+                        protect_hidden: false,
+                        hidden_password: None,
+                    },
+                )?;
+                let slot = if is_hidden { "hidden" } else { "primary" };
+                println!(
+                    "restored {slot} header into {} from embedded backup",
+                    container.display()
+                );
+            }
             HeaderCmd::Check { infile } => {
                 let n = inspect_header_backup(&infile)?;
                 println!(
@@ -708,15 +782,20 @@ fn run() -> Result<()> {
                     println!("(no mounts)");
                 } else {
                     println!(
-                        "{:<12} {:<14} {:<8} CONTAINER → MOUNTPOINT",
-                        "ID", "BACKEND", "FS"
+                        "{:<12} {:<14} {:<8} {:<24} CONTAINER → MOUNTPOINT",
+                        "ID", "BACKEND", "FS", "CIPHER"
                     );
                     for st in mounts {
                         println!(
-                            "{:<12} {:<14} {:<8} {} → {}",
+                            "{:<12} {:<14} {:<8} {:<24} {} → {}",
                             st.id,
                             st.backend,
                             st.fs,
+                            if st.cipher.is_empty() {
+                                "unknown"
+                            } else {
+                                st.cipher.as_str()
+                            },
                             st.container.display(),
                             st.mountpoint.display()
                         );
@@ -760,8 +839,8 @@ fn run() -> Result<()> {
             KeywrapCmd::Gen { ek, dk } => {
                 let (ek_bytes, dk_bytes) = mlkem_generate_keypair()?;
                 fs::write(ek, ek_bytes)?;
-                fs::write(dk, dk_bytes)?;
-                println!("wrote ML-KEM-768 keypair");
+                write_private_file(&dk, &dk_bytes)?;
+                println!("wrote ML-KEM-768 keypair (dk mode 0600)");
             }
             KeywrapCmd::Wrap {
                 ek,
@@ -769,7 +848,7 @@ fn run() -> Result<()> {
                 outfile,
             } => {
                 let ek_bytes = fs::read(ek)?;
-                let mut pt = fs::read(infile)?;
+                let mut pt = Zeroizing::new(fs::read(infile)?);
                 while pt.len() % 16 != 0 {
                     pt.push(0);
                 }
@@ -785,7 +864,7 @@ fn run() -> Result<()> {
                 infile,
                 outfile,
             } => {
-                let dk_bytes = fs::read(dk)?;
+                let dk_bytes = Zeroizing::new(fs::read(dk)?);
                 let data = fs::read(infile)?;
                 if data.len() < 4 {
                     bail!("truncated wrap file");
@@ -799,7 +878,7 @@ fn run() -> Result<()> {
                     ciphertext: data[4 + n..].to_vec(),
                 };
                 let pt = mlkem_decapsulate_key(&dk_bytes, &wrapped)?;
-                fs::write(outfile, pt.as_slice())?;
+                write_private_file(&outfile, pt.as_slice())?;
             }
         },
         Commands::Bench { pim } => {
@@ -908,9 +987,7 @@ fn run_attach(device: &str, mapper: &str, keyfile: &[PathBuf], pim: i32, prf: &s
             hidden_password: None,
         },
     )?;
-    for mut k in kfs {
-        k.zeroize();
-    }
+    drop(kfs);
     if opened.cipher != VolumeCipher::Aes256 || opened.master.len() != 64 {
         bail!("dm helper maps AES-256-XTS only");
     }

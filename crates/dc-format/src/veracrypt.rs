@@ -112,149 +112,99 @@ impl KdfKind {
     }
 }
 
+fn try_ciphers(
+    enc: &[u8; VC_HEADER_EFFECTIVE - SALT_SIZE],
+    key: &[u8],
+    ciphers: &[VolumeCipher],
+    prf: PrfId,
+) -> Result<Option<VeraCryptHeader>, VeraCryptError> {
+    for &cipher in ciphers {
+        let xts = DiskXts::open(cipher, key).map_err(|e| VeraCryptError::Crypto(e.to_string()))?;
+        let mut buf = Zeroizing::new(*enc);
+        xts.decrypt_sector(0, buf.as_mut())
+            .map_err(|e| VeraCryptError::Crypto(e.to_string()))?;
+        if let Ok(mut header) = parse_header(&buf) {
+            header.cipher = cipher;
+            header.prf = prf;
+            return Ok(Some(header));
+        }
+    }
+    Ok(None)
+}
+
+const SINGLE_CIPHERS: &[VolumeCipher] = &[
+    VolumeCipher::Aes256,
+    VolumeCipher::Kuznyechik,
+    VolumeCipher::Twofish,
+    VolumeCipher::Camellia,
+];
+
+const CASCADE_CIPHERS: &[VolumeCipher] = &[
+    VolumeCipher::AesTwofish,
+    VolumeCipher::KuznyechikTwofish,
+    VolumeCipher::KuznyechikAes,
+    VolumeCipher::CamelliaKuznyechik,
+];
+
 fn try_with_kdf(
     salt: &[u8],
     enc: &[u8; VC_HEADER_EFFECTIVE - SALT_SIZE],
     opts: &VeraCryptOpenOptions<'_>,
     kind: KdfKind,
 ) -> Result<VeraCryptHeader, VeraCryptError> {
-    let mut key = Zeroizing::new([0u8; 64]);
-    match kind {
-        KdfKind::Argon2id => {
-            derive_header_key_argon2id(opts.password, opts.keyfiles, salt, opts.pim, key.as_mut())
-                .map_err(|e| VeraCryptError::Crypto(e.to_string()))?
+    if matches!(kind, KdfKind::Argon2id) {
+        // Argon2id always derives 192 bytes in a single pass, so cascades cost no extra KDF work.
+        let mut wide = Zeroizing::new([0u8; 128]);
+        derive_header_key_argon2id(opts.password, opts.keyfiles, salt, opts.pim, wide.as_mut())
+            .map_err(|e| VeraCryptError::Crypto(e.to_string()))?;
+        if let Some(h) = try_ciphers(enc, &wide[..64], SINGLE_CIPHERS, kind.prf())? {
+            return Ok(h);
         }
-        KdfKind::Pbkdf2Sha512 => derive_header_key_pbkdf2_sha512(
-            opts.password,
-            opts.keyfiles,
-            salt,
-            opts.pim,
-            key.as_mut(),
-        )
-        .map_err(|e| VeraCryptError::Crypto(e.to_string()))?,
-        KdfKind::Pbkdf2Sha256 => derive_header_key_pbkdf2_sha256(
-            opts.password,
-            opts.keyfiles,
-            salt,
-            opts.pim,
-            key.as_mut(),
-        )
-        .map_err(|e| VeraCryptError::Crypto(e.to_string()))?,
-        KdfKind::Pbkdf2Blake2s => derive_header_key_pbkdf2_blake2s(
-            opts.password,
-            opts.keyfiles,
-            salt,
-            opts.pim,
-            key.as_mut(),
-        )
-        .map_err(|e| VeraCryptError::Crypto(e.to_string()))?,
-        KdfKind::Pbkdf2Whirlpool => derive_header_key_pbkdf2_whirlpool(
-            opts.password,
-            opts.keyfiles,
-            salt,
-            opts.pim,
-            key.as_mut(),
-        )
-        .map_err(|e| VeraCryptError::Crypto(e.to_string()))?,
-        KdfKind::Pbkdf2Streebog => derive_header_key_pbkdf2_streebog(
-            opts.password,
-            opts.keyfiles,
-            salt,
-            opts.pim,
-            key.as_mut(),
-        )
-        .map_err(|e| VeraCryptError::Crypto(e.to_string()))?,
+        if let Some(h) = try_ciphers(enc, wide.as_ref(), CASCADE_CIPHERS, kind.prf())? {
+            return Ok(h);
+        }
+        return Err(VeraCryptError::Auth);
     }
 
-    let mut accepted = None;
-    for cipher in [
-        VolumeCipher::Aes256,
-        VolumeCipher::Kuznyechik,
-        VolumeCipher::Twofish,
-        VolumeCipher::Camellia,
-    ] {
-        let xts = DiskXts::open(cipher, key.as_ref())
-            .map_err(|e| VeraCryptError::Crypto(e.to_string()))?;
-        let mut buf = *enc;
-        xts.decrypt_sector(0, &mut buf)
-            .map_err(|e| VeraCryptError::Crypto(e.to_string()))?;
-        if parse_header(&buf).is_ok() {
-            accepted = Some((buf, cipher));
-            break;
-        }
+    let mut key = Zeroizing::new([0u8; 64]);
+    derive_pbkdf2(kind, opts, salt, key.as_mut())?;
+    if let Some(h) = try_ciphers(enc, key.as_ref(), SINGLE_CIPHERS, kind.prf())? {
+        return Ok(h);
     }
-    if accepted.is_none()
-        && matches!(
-            kind,
-            KdfKind::Pbkdf2Sha512
-                | KdfKind::Pbkdf2Sha256
-                | KdfKind::Pbkdf2Blake2s
-                | KdfKind::Pbkdf2Whirlpool
-                | KdfKind::Pbkdf2Streebog
-        )
-    {
-        let mut wide = Zeroizing::new([0u8; 128]);
-        let derived = match kind {
-            KdfKind::Pbkdf2Sha512 => derive_header_key_pbkdf2_sha512(
-                opts.password,
-                opts.keyfiles,
-                salt,
-                opts.pim,
-                wide.as_mut(),
-            ),
-            KdfKind::Pbkdf2Sha256 => derive_header_key_pbkdf2_sha256(
-                opts.password,
-                opts.keyfiles,
-                salt,
-                opts.pim,
-                wide.as_mut(),
-            ),
-            KdfKind::Pbkdf2Blake2s => derive_header_key_pbkdf2_blake2s(
-                opts.password,
-                opts.keyfiles,
-                salt,
-                opts.pim,
-                wide.as_mut(),
-            ),
-            KdfKind::Pbkdf2Whirlpool => derive_header_key_pbkdf2_whirlpool(
-                opts.password,
-                opts.keyfiles,
-                salt,
-                opts.pim,
-                wide.as_mut(),
-            ),
-            KdfKind::Pbkdf2Streebog => derive_header_key_pbkdf2_streebog(
-                opts.password,
-                opts.keyfiles,
-                salt,
-                opts.pim,
-                wide.as_mut(),
-            ),
-            _ => unreachable!(),
-        };
-        derived.map_err(|e| VeraCryptError::Crypto(e.to_string()))?;
-        for cipher in [
-            VolumeCipher::AesTwofish,
-            VolumeCipher::KuznyechikTwofish,
-            VolumeCipher::KuznyechikAes,
-            VolumeCipher::CamelliaKuznyechik,
-        ] {
-            let xts = DiskXts::open(cipher, wide.as_ref())
-                .map_err(|e| VeraCryptError::Crypto(e.to_string()))?;
-            let mut buf = *enc;
-            xts.decrypt_sector(0, &mut buf)
-                .map_err(|e| VeraCryptError::Crypto(e.to_string()))?;
-            if parse_header(&buf).is_ok() {
-                accepted = Some((buf, cipher));
-                break;
-            }
-        }
+
+    let mut wide = Zeroizing::new([0u8; 128]);
+    derive_pbkdf2(kind, opts, salt, wide.as_mut())?;
+    if let Some(h) = try_ciphers(enc, wide.as_ref(), CASCADE_CIPHERS, kind.prf())? {
+        return Ok(h);
     }
-    let (buf, cipher) = accepted.ok_or(VeraCryptError::Auth)?;
-    let mut header = parse_header(&buf)?;
-    header.cipher = cipher;
-    header.prf = kind.prf();
-    Ok(header)
+    Err(VeraCryptError::Auth)
+}
+
+fn derive_pbkdf2(
+    kind: KdfKind,
+    opts: &VeraCryptOpenOptions<'_>,
+    salt: &[u8],
+    out: &mut [u8],
+) -> Result<(), VeraCryptError> {
+    match kind {
+        KdfKind::Pbkdf2Sha512 => {
+            derive_header_key_pbkdf2_sha512(opts.password, opts.keyfiles, salt, opts.pim, out)
+        }
+        KdfKind::Pbkdf2Sha256 => {
+            derive_header_key_pbkdf2_sha256(opts.password, opts.keyfiles, salt, opts.pim, out)
+        }
+        KdfKind::Pbkdf2Blake2s => {
+            derive_header_key_pbkdf2_blake2s(opts.password, opts.keyfiles, salt, opts.pim, out)
+        }
+        KdfKind::Pbkdf2Whirlpool => {
+            derive_header_key_pbkdf2_whirlpool(opts.password, opts.keyfiles, salt, opts.pim, out)
+        }
+        KdfKind::Pbkdf2Streebog => {
+            derive_header_key_pbkdf2_streebog(opts.password, opts.keyfiles, salt, opts.pim, out)
+        }
+        KdfKind::Argon2id => unreachable!(),
+    }
+    .map_err(|e| VeraCryptError::Crypto(e.to_string()))
 }
 
 fn u32_eq(a: u32, b: u32) -> bool {
@@ -270,26 +220,13 @@ pub fn parse_header(
         return Err(VeraCryptError::Auth);
     }
 
+    // Full header layout: salt(64) + payload(448).
+    // Header CRC at payload 188..192 covers payload 0..188 (header bytes 64..252).
+    // Key CRC at payload 8..12 covers payload 192..448 (header bytes 256..512).
+    let header_crc = BigEndian::read_u32(&buf[188..192]);
     let key_crc = BigEndian::read_u32(&buf[8..12]);
-    let computed_key_crc = crc32(&buf[192..448]); // bytes 256-511 of full header = offset 192 in payload
-                                                  // Full header layout: salt(64) + payload. Payload offset 0 = header offset 64.
-                                                  // Key area at header 256..511 → payload 192..447 (256 bytes)
     let key_area = &buf[192..448];
-    if !u32_eq(crc32(key_area), key_crc) {
-        // Some volumes store CRC differently — still check header CRC
-        let _ = computed_key_crc;
-    }
-
-    let header_crc = BigEndian::read_u32(&buf[188..192]); // offset 252 in full hdr → 188 in payload
-    let mut hdr_fields = [0u8; 188];
-    hdr_fields.copy_from_slice(&buf[0..188]);
-    if !u32_eq(crc32(&hdr_fields), header_crc) {
-        // VeraCrypt: CRC of decrypted bytes 64-251 of full header = payload 0..187
-        return Err(VeraCryptError::Auth);
-    }
-
-    // Re-check key CRC properly
-    if !u32_eq(crc32(key_area), key_crc) {
+    if !u32_eq(crc32(&buf[0..188]), header_crc) || !u32_eq(crc32(key_area), key_crc) {
         return Err(VeraCryptError::Auth);
     }
 

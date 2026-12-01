@@ -4,6 +4,10 @@
 
 ### Added
 
+- `dc header restore-embedded` restores a damaged DC01 primary or hidden header directly from the container's embedded backup header slots after authenticating the backup header. Hidden-volume creation now also populates the embedded hidden backup slot.
+- `--password-env` / `--hidden-password-env` / `--new-password-env` on `dc create`, `dc mount`, and `dc chpasswd`.
+- Live FUSE (`--live`) now supports `setattr` (truncate/overwrite), `rmdir`, `rename`, and `statfs`.
+- `dc status` and the GUI slot list now display the active volume's disk cipher.
 - `sudo dc attach` maps an AES-256-XTS volume through a root `dc helper` process and `cryptsetup`. The master key stays on a pipe. Not run on a disk.
 - Initramfs local-top calls `dc attach`. Windows mount requests and EFI module logic have host-side checks. No `.sys` or `.efi` was built or loaded.
 - CI fuzz of decrypted header payloads and sector XTS (`header_payload`, `sector_xts`), with a crash policy. The KDF target stays local.
@@ -19,6 +23,9 @@
 
 ### Changed
 
+- ML-KEM-768 key wrap (`dc-crypto::keywrap`) now uses Encrypt-then-MAC (HMAC-SHA256 over encapsulated key and ciphertext, constant-time verified before decrypt) and writes decapsulation keys / unwrapped outputs mode `0600`.
+- Session key store upgraded to `DCSESS02` so non-AES VeraCrypt ciphers and 2-cipher cascades (128-byte keys) dismount with the original cipher instead of failing or assuming AES-256-XTS (`DCSESS01` remains readable).
+- Hardened Linux mount paths: strict mount-id validation (blocks traversal and duplicate active mount IDs), FAT checkout filename validation (blocks path traversal), checkout checkin skips symlinks, private `0700`/`0600` permissions on state/temp/mount directories, and strict sector-I/O bounds checks.
 - GUI text rendering uses `lru` 0.16.4 via a pinned copy of iced_glyphon 0.6.0. That drops the vulnerable 0.12.5 release.
 - DC01 format version 1 is the frozen on-disk contract (`docs/FORMAT.md`)
 - Threat model signed off against the shipped Linux file-container features

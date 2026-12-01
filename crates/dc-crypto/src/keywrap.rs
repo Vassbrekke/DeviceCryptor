@@ -2,6 +2,7 @@
 
 use ::kem::{Decapsulate, Encapsulate};
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use ml_kem::array::Array;
 use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use rand_core::OsRng;
@@ -9,7 +10,11 @@ use sha2::Sha256;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::Aes256Xts;
+use crate::{secure_eq, Aes256Xts};
+
+type HmacSha256 = Hmac<Sha256>;
+const WRAP_INFO: &[u8] = b"DeviceCryptor/ML-KEM-wrap/v2";
+const TAG_LEN: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum KeyWrapError {
@@ -29,7 +34,25 @@ pub struct WrappedKey {
     pub ciphertext: Vec<u8>,
 }
 
-/// Encapsulate to an ML-KEM-768 public key and seal `plaintext` with derived AES-256-XTS.
+fn derive_wrap_keys(shared: &[u8]) -> Result<Zeroizing<[u8; 96]>, KeyWrapError> {
+    let hk = Hkdf::<Sha256>::new(None, shared);
+    let mut keys = Zeroizing::new([0u8; 96]);
+    hk.expand(WRAP_INFO, keys.as_mut())
+        .map_err(|_| KeyWrapError::Kem)?;
+    Ok(keys)
+}
+
+fn compute_tag(mac_key: &[u8], ek_ct: &[u8], body: &[u8]) -> Result<[u8; TAG_LEN], KeyWrapError> {
+    let mut mac = HmacSha256::new_from_slice(mac_key).map_err(|_| KeyWrapError::Kem)?;
+    mac.update(&(ek_ct.len() as u64).to_le_bytes());
+    mac.update(ek_ct);
+    mac.update(&(body.len() as u64).to_le_bytes());
+    mac.update(body);
+    Ok(mac.finalize().into_bytes().into())
+}
+
+/// Encapsulate to an ML-KEM-768 public key and seal `plaintext` with derived AES-256-XTS
+/// plus an HMAC-SHA256 authentication tag (Encrypt-then-MAC).
 pub fn mlkem_encapsulate_key(
     recipient_ek_bytes: &[u8],
     plaintext: &[u8],
@@ -41,16 +64,15 @@ pub fn mlkem_encapsulate_key(
     let ek_arr = Array::try_from(recipient_ek_bytes).map_err(|_| KeyWrapError::Kem)?;
     let ek = Ek::from_bytes(&ek_arr);
     let (ek_ct, shared) = ek.encapsulate(&mut OsRng).map_err(|_| KeyWrapError::Kem)?;
-    let hk = Hkdf::<Sha256>::new(None, shared.as_slice());
-    let mut xts_key = Zeroizing::new([0u8; 64]);
-    hk.expand(b"DeviceCryptor/ML-KEM-wrap/v1", xts_key.as_mut())
-        .map_err(|_| KeyWrapError::Kem)?;
-    let xts = Aes256Xts::new(xts_key.as_ref())?;
-    let mut ct = plaintext.to_vec();
-    xts.encrypt_sector(0, &mut ct)?;
+    let keys = derive_wrap_keys(shared.as_slice())?;
+    let xts = Aes256Xts::new(&keys[..64])?;
+    let mut body = plaintext.to_vec();
+    xts.encrypt_sector(0, &mut body)?;
+    let tag = compute_tag(&keys[64..96], ek_ct.as_slice(), &body)?;
+    body.extend_from_slice(&tag);
     Ok(WrappedKey {
         encapsulated_key: ek_ct.as_slice().to_vec(),
-        ciphertext: ct,
+        ciphertext: body,
     })
 }
 
@@ -58,31 +80,37 @@ pub fn mlkem_decapsulate_key(
     dk_bytes: &[u8],
     wrapped: &WrappedKey,
 ) -> Result<Zeroizing<Vec<u8>>, KeyWrapError> {
+    if wrapped.ciphertext.len() < 16 + TAG_LEN
+        || wrapped.ciphertext.len() > 4096 + TAG_LEN
+        || (wrapped.ciphertext.len() - TAG_LEN) % 16 != 0
+    {
+        return Err(KeyWrapError::Ciphertext);
+    }
     type Dk = <MlKem768 as KemCore>::DecapsulationKey;
     let dk_arr = Array::try_from(dk_bytes).map_err(|_| KeyWrapError::Kem)?;
     let dk = Dk::from_bytes(&dk_arr);
     let ek_ct = Array::try_from(wrapped.encapsulated_key.as_slice())
         .map_err(|_| KeyWrapError::Ciphertext)?;
     let shared = dk.decapsulate(&ek_ct).map_err(|_| KeyWrapError::Kem)?;
-    let hk = Hkdf::<Sha256>::new(None, shared.as_slice());
-    let mut xts_key = Zeroizing::new([0u8; 64]);
-    hk.expand(b"DeviceCryptor/ML-KEM-wrap/v1", xts_key.as_mut())
-        .map_err(|_| KeyWrapError::Kem)?;
-    let xts = Aes256Xts::new(xts_key.as_ref())?;
-    let mut pt = wrapped.ciphertext.clone();
-    if pt.is_empty() || pt.len() % 16 != 0 {
+    let keys = derive_wrap_keys(shared.as_slice())?;
+    let body_len = wrapped.ciphertext.len() - TAG_LEN;
+    let (body, tag) = wrapped.ciphertext.split_at(body_len);
+    let expected = compute_tag(&keys[64..96], ek_ct.as_slice(), body)?;
+    if !secure_eq(&expected, tag) {
         return Err(KeyWrapError::Ciphertext);
     }
+    let xts = Aes256Xts::new(&keys[..64])?;
+    let mut pt = Zeroizing::new(body.to_vec());
     xts.decrypt_sector(0, &mut pt)?;
-    Ok(Zeroizing::new(pt))
+    Ok(pt)
 }
 
 /// Generate an ML-KEM-768 keypair; returns (encapsulation_key, decapsulation_key) bytes.
-pub fn mlkem_generate_keypair() -> Result<(Vec<u8>, Vec<u8>), KeyWrapError> {
+pub fn mlkem_generate_keypair() -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), KeyWrapError> {
     let (dk, ek) = MlKem768::generate(&mut OsRng);
     Ok((
         ek.as_bytes().as_slice().to_vec(),
-        dk.as_bytes().as_slice().to_vec(),
+        Zeroizing::new(dk.as_bytes().as_slice().to_vec()),
     ))
 }
 
@@ -99,14 +127,52 @@ mod tests {
         assert_eq!(&out[..], msg);
     }
 
+    #[test]
+    fn wrap_rejects_tampered_ciphertext_ek_or_wrong_dk() {
+        let (ek, dk) = mlkem_generate_keypair().unwrap();
+        let (_, other_dk) = mlkem_generate_keypair().unwrap();
+        let msg = b"0123456789abcdef0123456789abcdef";
+        let wrapped = mlkem_encapsulate_key(&ek, msg).unwrap();
+
+        assert!(matches!(
+            mlkem_decapsulate_key(&other_dk, &wrapped),
+            Err(KeyWrapError::Ciphertext)
+        ));
+
+        let mut bad_ct = wrapped.clone();
+        bad_ct.ciphertext[0] ^= 0x01;
+        assert!(matches!(
+            mlkem_decapsulate_key(&dk, &bad_ct),
+            Err(KeyWrapError::Ciphertext)
+        ));
+
+        let mut bad_tag = wrapped.clone();
+        *bad_tag.ciphertext.last_mut().unwrap() ^= 0x80;
+        assert!(matches!(
+            mlkem_decapsulate_key(&dk, &bad_tag),
+            Err(KeyWrapError::Ciphertext)
+        ));
+
+        let mut bad_ek = wrapped;
+        bad_ek.encapsulated_key[0] ^= 0x01;
+        assert!(matches!(
+            mlkem_decapsulate_key(&dk, &bad_ek),
+            Err(KeyWrapError::Ciphertext)
+        ));
+    }
+
     /// NIST ACVP ML-KEM-768 keyGen FIPS203, tcId 26 (commit 65370b8).
     #[test]
     fn mlkem768_keygen_matches_nist_acvp() {
         use ml_kem::B32;
         use sha2::{Digest, Sha256};
 
-        let d = B32::from(hex32("E34A701C4C87582F42264EE422D3C684D97611F2523EFE0C998AF05056D693DC"));
-        let z = B32::from(hex32("A85768F3486BD32A01BF9A8F21EA938E648EAE4E5448C34C3EB88820B159EEDD"));
+        let d = B32::from(hex32(
+            "E34A701C4C87582F42264EE422D3C684D97611F2523EFE0C998AF05056D693DC",
+        ));
+        let z = B32::from(hex32(
+            "A85768F3486BD32A01BF9A8F21EA938E648EAE4E5448C34C3EB88820B159EEDD",
+        ));
         let (dk, ek) = MlKem768::generate_deterministic(&d, &z);
         assert_eq!(
             hex::encode(Sha256::digest(ek.as_bytes())),
@@ -122,7 +188,7 @@ mod tests {
     #[test]
     fn mlkem768_encap_matches_nist_acvp() {
         use ::kem::Decapsulate;
-        use ml_kem::{B32, EncapsulateDeterministic};
+        use ml_kem::{EncapsulateDeterministic, B32};
 
         let case: serde_json::Value =
             serde_json::from_str(include_str!("../tests/mlkem768-acvp-encap.json")).unwrap();

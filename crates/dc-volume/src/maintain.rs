@@ -111,11 +111,22 @@ pub fn backup_headers(container: &Path, dest: &Path) -> Result<(), VolumeError> 
             fs::create_dir_all(parent)?;
         }
     }
-    fs::write(dest, out)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = FsOpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(dest)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        f.write_all(&out)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(dest, out)?;
     }
     Ok(())
 }
@@ -168,6 +179,46 @@ pub fn restore_headers(container: &Path, backup_file: &Path) -> Result<(), Volum
     file.write_all(body)?;
     file.sync_all()?;
     Ok(())
+}
+
+/// Restore a damaged DC01 primary or hidden header from the container's own
+/// embedded backup header slots at the end of the file.
+///
+/// The credentials in `opts` must unlock the embedded backup header before
+/// anything is written. Returns `Ok(true)` if the hidden slot was restored,
+/// or `Ok(false)` if the primary slot was restored.
+pub fn restore_headers_from_embedded(
+    container: &Path,
+    opts: &OpenOptions<'_>,
+) -> Result<bool, VolumeError> {
+    let mut file = FsOpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(container)?;
+    let file_len = file.metadata()?.len();
+    if file_len < DATA_OFFSET + HEADER_SLOT_SIZE * 2 {
+        return Err(VolumeError::Invalid("container too small"));
+    }
+    let dc_opts = Dc01OpenOptions {
+        password: opts.password,
+        keyfiles: opts.keyfiles,
+    };
+
+    let candidates = [
+        (file_len - HEADER_SLOT_SIZE * 2, 0u64, false),
+        (file_len - HEADER_SLOT_SIZE, HIDDEN_HEADER_OFFSET, true),
+    ];
+    let mut hdr = [0u8; 512];
+    for (src_off, dst_off, is_hidden) in candidates {
+        file.seek(SeekFrom::Start(src_off))?;
+        file.read_exact(&mut hdr)?;
+        if open_dc01_header(&hdr, &dc_opts).is_ok() {
+            write_header_slot(&mut file, dst_off, &hdr)?;
+            file.sync_all()?;
+            return Ok(is_hidden);
+        }
+    }
+    Err(VolumeError::Auth)
 }
 
 #[cfg(test)]
@@ -348,5 +399,43 @@ mod tests {
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&bak);
+    }
+
+    #[test]
+    fn embedded_backup_restores_primary_and_hidden_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("emb.dc");
+        crate::session::create_container_with_hidden(
+            &path,
+            &CreateOptions {
+                password: b"outer-pass",
+                size: 4 * 1024 * 1024,
+                sparse: true,
+                ..CreateOptions::default()
+            },
+            b"hidden-pass",
+            1024 * 1024,
+        )
+        .unwrap();
+
+        // Corrupt both primary and hidden headers at the front of the file.
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[80] ^= 0xff;
+        bytes[HIDDEN_HEADER_OFFSET as usize + 80] ^= 0xff;
+        fs::write(&path, &bytes).unwrap();
+
+        assert!(open_container(&path, &opts(b"outer-pass")).is_err());
+        assert!(open_container(&path, &opts(b"hidden-pass")).is_err());
+        assert!(restore_headers_from_embedded(&path, &opts(b"wrong-pass")).is_err());
+
+        // Restore primary from embedded backup.
+        assert!(!restore_headers_from_embedded(&path, &opts(b"outer-pass")).unwrap());
+        open_container(&path, &opts(b"outer-pass")).unwrap();
+        assert!(open_container(&path, &opts(b"hidden-pass")).is_err());
+
+        // Restore hidden from embedded backup.
+        assert!(restore_headers_from_embedded(&path, &opts(b"hidden-pass")).unwrap());
+        let h = open_container(&path, &opts(b"hidden-pass")).unwrap();
+        assert!(h.is_hidden);
     }
 }

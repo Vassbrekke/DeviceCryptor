@@ -23,7 +23,7 @@ use dc_volume::{
 use iced::theme::Palette;
 use iced::widget::{button, checkbox, column, pick_list, row, scrollable, text, text_input, Space};
 use iced::{window, Color, Element, Length, Size, Subscription, Task, Theme};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(target_os = "linux")]
 use dc_volume::{
@@ -247,6 +247,7 @@ struct StatusRow {
     mountpoint: String,
     fs: String,
     session_store: String,
+    cipher: String,
 }
 
 impl Default for App {
@@ -405,8 +406,10 @@ impl App {
             position: window::Position::Centered,
             ..window::Settings::default()
         });
-        let mut app = Self::default();
-        app.main_id = main_id;
+        let mut app = Self {
+            main_id,
+            ..Self::default()
+        };
         app.surfaces.insert(main_id, Surface::Main);
         let refresh = app.refresh_status();
         (app, Task::batch([open.discard(), refresh]))
@@ -758,9 +761,9 @@ impl App {
                 return self.run_op(move || {
                     let (ekb, dkb) = mlkem_generate_keypair()?;
                     fs::write(&ek, ekb)?;
-                    fs::write(&dk, dkb)?;
+                    write_private_file(&dk, &dkb)?;
                     Ok(format!(
-                        "wrote ML-KEM-768 keypair\n  ek: {}\n  dk: {}",
+                        "wrote ML-KEM-768 keypair (dk mode 0600)\n  ek: {}\n  dk: {}",
                         ek.display(),
                         dk.display()
                     ))
@@ -772,7 +775,7 @@ impl App {
                 let outfile = PathBuf::from(self.kw_outfile.clone());
                 return self.run_op(move || {
                     let ek_bytes = fs::read(&ek)?;
-                    let mut pt = fs::read(&infile)?;
+                    let mut pt = Zeroizing::new(fs::read(&infile)?);
                     while pt.len() % 16 != 0 {
                         pt.push(0);
                     }
@@ -790,7 +793,7 @@ impl App {
                 let infile = PathBuf::from(self.kw_infile.clone());
                 let outfile = PathBuf::from(self.kw_outfile.clone());
                 return self.run_op(move || {
-                    let dk_bytes = fs::read(&dk)?;
+                    let dk_bytes = Zeroizing::new(fs::read(&dk)?);
                     let data = fs::read(&infile)?;
                     if data.len() < 4 {
                         anyhow::bail!("truncated wrap file");
@@ -804,8 +807,8 @@ impl App {
                         ciphertext: data[4 + n..].to_vec(),
                     };
                     let pt = mlkem_decapsulate_key(&dk_bytes, &wrapped)?;
-                    fs::write(&outfile, pt.as_slice())?;
-                    Ok(format!("unwrapped → {}", outfile.display()))
+                    write_private_file(&outfile, pt.as_slice())?;
+                    Ok(format!("unwrapped → {} (mode 0600)", outfile.display()))
                 });
             }
 
@@ -1124,7 +1127,11 @@ impl App {
         let (vol, enc, ty, mnt) = if let Some(m) = mounted {
             (
                 shorten(&m.container, 36),
-                "AES-256-XTS".to_string(),
+                if m.cipher.is_empty() {
+                    "AES-256-XTS".to_string()
+                } else {
+                    shorten(&m.cipher, 18)
+                },
                 type_label(m),
                 shorten(&m.mountpoint, 28),
             )
@@ -1154,11 +1161,16 @@ impl App {
     }
 
     fn extra_row(&self, m: &StatusRow) -> Element<'_, Message> {
+        let enc = if m.cipher.is_empty() {
+            "AES-256-XTS".to_string()
+        } else {
+            shorten(&m.cipher, 18)
+        };
         row![
             cell(shorten(&m.id, 8), 48.0),
             cell(shorten(&m.container, 36), 280.0),
             cell("—", 70.0),
-            cell("AES-256-XTS", 110.0),
+            cell(enc, 110.0),
             cell(type_label(m), 90.0),
             cell(shorten(&m.mountpoint, 28), 220.0),
         ]
@@ -1585,7 +1597,7 @@ impl App {
             text("Experimental encrypted containers. Not independently audited.").size(13),
             text("Do not use it for irreplaceable data.").size(13),
             text("Native format DC01: AES-256-XTS, Argon2id, BLAKE3 header MAC.").size(13),
-            text("Compat mount: some VeraCrypt/TrueCrypt volumes on the AES-XTS path only.")
+            text("Compat mount: VeraCrypt AES, Kuznyechik, Twofish, Camellia, and non-Serpent cascades.")
                 .size(13),
             text("ML-KEM-768 is an optional key-export wrap, not a disk cipher.").size(13),
             text("This window follows the classic VeraCrypt layout. It is not VeraCrypt.").size(13),
@@ -1735,14 +1747,16 @@ fn default_mountpoint(slot: u8) -> String {
     format!("{home}/dc-mnt/slot{slot}")
 }
 
-fn load_keyfiles(paths: &str) -> anyhow::Result<Vec<Vec<u8>>> {
+fn load_keyfiles(paths: &str) -> anyhow::Result<Vec<Zeroizing<Vec<u8>>>> {
     let mut out = Vec::new();
     for part in paths.split([',', ':']) {
         let p = part.trim();
         if p.is_empty() {
             continue;
         }
-        out.push(fs::read(p).map_err(|e| anyhow::anyhow!("read keyfile {p}: {e}"))?);
+        out.push(Zeroizing::new(
+            fs::read(p).map_err(|e| anyhow::anyhow!("read keyfile {p}: {e}"))?,
+        ));
     }
     Ok(out)
 }
@@ -1752,6 +1766,32 @@ fn parse_pim(s: &str) -> anyhow::Result<i32> {
         return Ok(0);
     }
     Ok(s.trim().parse()?)
+}
+
+fn write_private_file(path: &std::path::Path, data: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, data)?;
+    }
+    Ok(())
 }
 
 fn write_keyfile(path: &std::path::Path, bytes: &str) -> anyhow::Result<String> {
@@ -1765,30 +1805,9 @@ fn write_keyfile(path: &std::path::Path, bytes: &str) -> anyhow::Result<String> 
     if path.as_os_str().is_empty() {
         anyhow::bail!("path required");
     }
-    let mut buf = vec![0u8; n as usize];
-    fill_random(&mut buf).map_err(|e| anyhow::anyhow!("rng: {e}"))?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(&buf)?;
-        f.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, &buf)?;
-    }
-    buf.zeroize();
+    let mut buf = Zeroizing::new(vec![0u8; n as usize]);
+    fill_random(buf.as_mut()).map_err(|e| anyhow::anyhow!("rng: {e}"))?;
+    write_private_file(path, &buf)?;
     Ok(format!("wrote keyfile {} ({} bytes)", path.display(), n))
 }
 
@@ -1802,6 +1821,14 @@ struct CreateSnap {
     hidden_mb: String,
     hidden_password: String,
     wipe: bool,
+}
+
+impl Drop for CreateSnap {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        self.confirm.zeroize();
+        self.hidden_password.zeroize();
+    }
 }
 
 impl From<&App> for CreateSnap {
@@ -1920,6 +1947,13 @@ struct MountSnap {
     hidden_password: String,
 }
 
+impl Drop for MountSnap {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        self.hidden_password.zeroize();
+    }
+}
+
 impl From<&App> for MountSnap {
     fn from(a: &App) -> Self {
         Self {
@@ -1983,7 +2017,11 @@ impl MountSnap {
                 } else {
                     st.cipher.as_str()
                 },
-                if st.kdf.is_empty() { "unknown" } else { st.kdf.as_str() },
+                if st.kdf.is_empty() {
+                    "unknown"
+                } else {
+                    st.kdf.as_str()
+                },
                 st.id,
                 if st.session_store.is_empty() {
                     "file"
@@ -2050,6 +2088,7 @@ fn load_status_rows() -> anyhow::Result<Vec<StatusRow>> {
                 mountpoint: st.mountpoint.display().to_string(),
                 fs: st.fs,
                 session_store: st.session_store,
+                cipher: st.cipher,
             })
             .collect())
     }
@@ -2065,6 +2104,12 @@ struct InfoSnap {
     keyfile: String,
     pim: String,
     prf: PrfChoice,
+}
+
+impl Drop for InfoSnap {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
 }
 
 impl From<&App> for InfoSnap {
@@ -2123,6 +2168,14 @@ struct ChpasswdSnap {
     confirm: String,
     keyfile: String,
     new_keyfile: String,
+}
+
+impl Drop for ChpasswdSnap {
+    fn drop(&mut self) {
+        self.old.zeroize();
+        self.new.zeroize();
+        self.confirm.zeroize();
+    }
 }
 
 impl From<&App> for ChpasswdSnap {

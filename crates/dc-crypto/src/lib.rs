@@ -18,9 +18,7 @@ pub use keywrap::{
     mlkem_decapsulate_key, mlkem_encapsulate_key, mlkem_generate_keypair, KeyWrapError, WrappedKey,
 };
 pub use secure::{secure_eq, SecureBytes};
-pub use xts::{
-    Aes256Xts, CamelliaXts, DiskXts, KuznyechikXts, TwofishXts, VolumeCipher, XtsError,
-};
+pub use xts::{Aes256Xts, CamelliaXts, DiskXts, KuznyechikXts, TwofishXts, VolumeCipher, XtsError};
 
 pub const SALT_SIZE: usize = 64;
 pub const HEADER_XTS_KEY_SIZE: usize = 64; // two AES-256 keys

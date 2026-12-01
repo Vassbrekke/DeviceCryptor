@@ -1,9 +1,9 @@
 use aes::cipher::{generic_array::GenericArray, KeyInit};
 use aes::Aes256;
+use camellia::Camellia256;
 use kuznyechik::Kuznyechik;
 use thiserror::Error;
 use twofish::Twofish;
-use camellia::Camellia256;
 use xts_mode::{get_tweak_default, Xts128};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -45,6 +45,34 @@ impl VolumeCipher {
             | Self::KuznyechikAes
             | Self::CamelliaKuznyechik => 128,
             _ => 64,
+        }
+    }
+
+    /// Compact tag for session metadata serialization.
+    pub fn to_id(self) -> u8 {
+        match self {
+            Self::Aes256 => 1,
+            Self::Kuznyechik => 2,
+            Self::Twofish => 3,
+            Self::Camellia => 4,
+            Self::AesTwofish => 5,
+            Self::KuznyechikTwofish => 6,
+            Self::KuznyechikAes => 7,
+            Self::CamelliaKuznyechik => 8,
+        }
+    }
+
+    pub fn from_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Self::Aes256),
+            2 => Some(Self::Kuznyechik),
+            3 => Some(Self::Twofish),
+            4 => Some(Self::Camellia),
+            5 => Some(Self::AesTwofish),
+            6 => Some(Self::KuznyechikTwofish),
+            7 => Some(Self::KuznyechikAes),
+            8 => Some(Self::CamelliaKuznyechik),
+            _ => None,
         }
     }
 }
@@ -396,7 +424,10 @@ mod tests {
         assert_eq!(VolumeCipher::Twofish.label(), "Twofish-XTS");
         assert_eq!(VolumeCipher::Camellia.label(), "Camellia-256-XTS");
         assert_eq!(VolumeCipher::AesTwofish.label(), "AES-Twofish-XTS");
-        assert_eq!(VolumeCipher::KuznyechikTwofish.label(), "Kuznyechik-Twofish-XTS");
+        assert_eq!(
+            VolumeCipher::KuznyechikTwofish.label(),
+            "Kuznyechik-Twofish-XTS"
+        );
         assert_eq!(VolumeCipher::KuznyechikAes.label(), "Kuznyechik-AES-XTS");
         assert_eq!(
             VolumeCipher::CamelliaKuznyechik.label(),
